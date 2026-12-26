@@ -158,6 +158,20 @@ class ProcessManager:
         logger.info("Started %s (pid=%d) on port %d", name, proc.pid, proc.port)
         return proc.pid
 
+    @staticmethod
+    def _leads_own_process_group(pid: int) -> bool:
+        """True when *pid* is still the leader of its own process group.
+
+        Agents are started with start_new_session=True, so the agent leads
+        the process group we are allowed to signal. A pid that no longer
+        leads a group of its own is either gone or has been reused by an
+        unrelated process, and its group must not be signalled.
+        """
+        try:
+            return os.getpgid(pid) == pid
+        except (ProcessLookupError, OSError):
+            return False
+
     def stop_agent(self, name: str, timeout: float = 5.0) -> bool:
         """Gracefully stop an agent: SIGTERM → wait → SIGKILL."""
         proc = self._agents.get(name)
@@ -168,21 +182,28 @@ class ProcessManager:
         pid = proc.pid
         logger.info("Stopping %s (pid=%d) …", name, pid)
 
-        # Try SIGTERM first
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except (ProcessLookupError, OSError):
-            pass
+        # Try SIGTERM first. The agent was started with start_new_session=True,
+        # so it leads its own process group and that group id is the agent's
+        # pid. Signal that group directly, and only while the pid still leads
+        # one: resolving a bare pid with os.getpgid() can hand back the group
+        # of an unrelated process that has since reused the pid, and
+        # signalling that group would terminate processes we never started.
+        if self._leads_own_process_group(pid):
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, OSError):
+                pass
 
         try:
             proc.subprocess.wait(timeout=timeout)
             logger.info("%s stopped gracefully", name)
         except subprocess.TimeoutExpired:
             logger.warning("%s did not stop in %.1fs — sending SIGKILL", name, timeout)
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                pass
+            if self._leads_own_process_group(pid):
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    pass
             try:
                 proc.subprocess.wait(timeout=3)
             except subprocess.TimeoutExpired:
